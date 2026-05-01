@@ -1,0 +1,109 @@
+services:
+  # ── 1. Piper TTS ─────────────────────────────────────────────────────────────
+  # Wyoming-protocol TTS server. Open WebUI reaches it at piper:10200 (Docker
+  # network). The voice is set via PIPER_VOICE in .env; run switch-voice.sh to
+  # change it without rebuilding. Voices are cached in the piper-voices volume.
+  #
+  # Configure in Open WebUI:
+  #   Admin Panel → Settings → Audio → TTS Engine → OpenAI-compatible
+  #   URL: http://piper:10200   API key: (leave blank)
+  piper:
+    image: lscr.io/linuxserver/piper:latest
+    container_name: piper-tts
+    ports:
+      - "5001:10200"          # external :5001 (macOS Control Center occupies :5000)
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=${TZ:-America/Los_Angeles}
+      - PIPER_VOICE=${PIPER_VOICE:-en_US-lessac-medium}
+    volumes:
+      - piper-voices:/config  # voice model files persist across restarts
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z localhost 10200 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s       # first boot downloads the voice model; give it time
+
+  # ── 2. Open WebUI ────────────────────────────────────────────────────────────
+  # Starts only after Piper is healthy. Connects to Ollama and ComfyUI on the
+  # macOS host via host.docker.internal (set by extra_hosts below).
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    container_name: open-webui
+    ports:
+      - "3000:8080"
+    environment:
+      # ── LLM (Step 6) ──────────────────────────────────────────────────────
+      - OLLAMA_BASE_URL=http://host.docker.internal:11434
+
+      # ── Image generation / ComfyUI (Step 6) ───────────────────────────────
+      - ENABLE_IMAGE_GENERATION=${ENABLE_IMAGE_GENERATION:-true}
+      - IMAGE_GENERATION_ENGINE=comfyui
+      - COMFYUI_BASE_URL=http://host.docker.internal:8188
+
+      # ── Whisper STT (Step 7) ──────────────────────────────────────────────
+      # Open WebUI runs Faster-Whisper in-process for audio file transcription.
+      # Options: tiny | base | small | medium | large-v3
+      # Larger = more accurate (especially for German); smaller = faster.
+      # base:   ~150 MB, good for English
+      # medium: ~750 MB, noticeably better for German / non-native speech
+      # large-v3: ~3 GB,  best accuracy, needs 8 GB+ RAM in the container
+      - WHISPER_MODEL=${WHISPER_MODEL:-base}
+      - WHISPER_MODEL_DIR=/app/backend/data/cache/whisper
+
+      # Real-time mic STT uses the browser's Web Speech API by default.
+      # To use a local Whisper server for mic input instead, uncomment:
+      # - AUDIO_STT_ENGINE=openai
+      # - AUDIO_STT_OPENAI_API_BASE_URL=http://host.docker.internal:8765/v1
+      # - AUDIO_STT_OPENAI_API_KEY=not-needed
+      # - AUDIO_STT_MODEL=Systran/faster-whisper-medium
+
+      # ── Piper TTS (Step 7) ────────────────────────────────────────────────
+      # Configure in the UI after first boot — see comment above on piper service.
+      # The environment variables below set it automatically:
+      - AUDIO_TTS_ENGINE=openai
+      - AUDIO_TTS_OPENAI_API_BASE_URL=http://piper:10200/v1
+      - AUDIO_TTS_OPENAI_API_KEY=not-needed
+      - AUDIO_TTS_VOICE=${PIPER_VOICE:-en_US-lessac-medium}
+
+      # ── Security ──────────────────────────────────────────────────────────
+      - WEBUI_SECRET_KEY=${WEBUI_SECRET_KEY:?Set WEBUI_SECRET_KEY in .env (run setup-macos.sh to auto-generate)}
+      - WEBUI_URL=${WEBUI_URL:-http://localhost:3000}
+    volumes:
+      - open-webui-data:/app/backend/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # needed on Linux Docker; no-op on Mac
+    depends_on:
+      piper:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8080/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 12
+      start_period: 90s
+
+  # ── 3. Nginx (optional) ───────────────────────────────────────────────────────
+  # Enable with:  docker compose --profile with-nginx up -d
+  #           or: ./scripts/start.sh --with-nginx
+  nginx:
+    image: nginx:alpine
+    container_name: nginx-proxy
+    ports:
+      - "80:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      open-webui:
+        condition: service_healthy
+    restart: unless-stopped
+    profiles:
+      - with-nginx
+
+volumes:
+  open-webui-data:
+  piper-voices:        # Piper downloads voice models here; persists between upgrades
